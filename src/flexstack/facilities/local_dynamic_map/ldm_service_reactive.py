@@ -1,6 +1,7 @@
 from __future__ import annotations
-import time
 import threading
+
+from ...utils.time_service import TimeService
 from .ldm_service import LDMService
 from .ldm_classes import AddDataProviderReq
 from .ldm_maintenance import LDMMaintenance
@@ -18,7 +19,7 @@ class LDMServiceReactive(LDMService):
 
     def __init__(self, ldm_maintenance: LDMMaintenance) -> None:
         super().__init__(ldm_maintenance)
-        self.last_subscription_time: float = time.monotonic()
+        self.last_subscription_time: float = TimeService.time()
         self.lock = threading.Lock()
 
     def add_provider_data(self, data: AddDataProviderReq) -> int | None:
@@ -36,8 +37,8 @@ class LDMServiceReactive(LDMService):
             Index of the added data in the database or None if the data could not be added.
         """
         index = super().add_provider_data(data)
-        if time.monotonic() - self.last_subscription_time >= ATTEND_SUBSCRIPTIONS_INTERVAL:
+        if TimeService.time() - self.last_subscription_time >= ATTEND_SUBSCRIPTIONS_INTERVAL:
             self.attend_subscriptions()
             with self.lock:
-                self.last_subscription_time = time.monotonic()
+                self.last_subscription_time = TimeService.time()
         return index

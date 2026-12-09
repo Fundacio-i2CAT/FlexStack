@@ -1,6 +1,7 @@
 from __future__ import annotations
 import logging
 
+from ..poti import units as poti_units
 from .ldm_maintenance import LDMMaintenance
 from .ldm_service import LDMService
 from .if_ldm_3 import InterfaceLDM3
@@ -39,3 +40,27 @@ class LDMFacility:
         # self.if_ldm_2 = InterfaceLDM2(self.ldm_service)
         self.if_ldm_3 = InterfaceLDM3(self.ldm_service)
         self.if_ldm_4 = InterfaceLDM4(self.ldm_service)
+
+    def update_area_from_poti(self, state) -> None:
+        """
+        Move the area of maintenance to the station's position (a PoTi
+        :class:`~flexstack.facilities.poti.KinematicState`), keeping its shape. Mirrors
+        RustFlexstack ``LdmFacility::update_area_from_poti``.
+        """
+        self.ldm_maintenance.update_area_center(poti_units.latitude(state.latitude_deg),
+                                                poti_units.longitude(state.longitude_deg))
+
+    def maintain(self) -> None:
+        """
+        Run one maintenance cycle now (ETSI EN 302 895 V1.1.1 (2014-09), clause 5.3.2):
+        expired records and records outside the area of maintenance are removed, then the
+        subscriptions are attended. For an LDM driven by its owner (discrete-event
+        simulation, tests), built with the "Reactive" maintenance and service: the owner
+        calls this periodically on its own clock (the "Thread" variants do every second).
+        Record validity and notification intervals are read from the stack's time source
+        (:class:`flexstack.utils.time_service.TimeService`).
+
+        Mirrors ``LdmFacility::maintain`` of RustFlexstack.
+        """
+        self.ldm_maintenance.collect_trash()
+        self.ldm_service.attend_subscriptions()

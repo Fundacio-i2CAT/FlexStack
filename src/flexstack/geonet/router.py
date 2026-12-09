@@ -45,6 +45,10 @@ from .tsb_extended_header import TSBExtendedHeader
 from .guc_extended_header import GUCExtendedHeader
 from .ls_extended_header import LSRequestExtendedHeader, LSReplyExtendedHeader
 from .position_vector import LongPositionVector, ShortPositionVector
+from ..facilities.poti import geodesy
+from ..facilities.poti import units as poti_units
+from ..facilities.poti.state import (ConfidenceLevel, KinematicState, NetworkPosition,
+                                     SecurityPosition)
 from .location_table import LocationTable, LocationTableEntry
 from .packet_buffer import (
     CbfPacketBuffer,
@@ -179,6 +183,9 @@ class Router:
         self.mib = mib
         self.dcc_net: DccNet | None = dcc_net
         self.ego_position_vector_lock = Lock()
+        # Altitude of the station (SF-SAP, EN 302 890-2 Table 3), for the elevation of
+        # the security header's generationLocation.
+        self.ego_altitude_m: Optional[float] = None
         self.ego_position_vector = LongPositionVector()
         self.setup_gn_address()
         self.link_layer: LinkLayer | None = None
@@ -592,11 +599,15 @@ class Router:
         self.indication_callback = callback
 
     def _generation_location(self) -> dict:
-        """ThreeDLocation of the ego position for the security header (elevation unavailable)."""
+        """
+        ThreeDLocation of the ego position for the security header (SF-SAP, EN 302
+        890-2 Table 3). Elevation per IEEE 1609.2-2016 from the PoTi altitude (the last
+        known one); 0 m above the ellipsoid before any.
+        """
         return {
             "latitude": self.ego_position_vector.latitude,
             "longitude": self.ego_position_vector.longitude,
-            "elevation": 0xF000,  # Uint16 unavailable per IEEE 1609.2
+            "elevation": poti_units.elevation_1609(self.ego_altitude_m),
         }
 
     def setup_gn_address(self) -> None:
@@ -808,11 +819,13 @@ class Router:
 
     @staticmethod
     def _area_coordinates(area: Area, lat: int, lon: int) -> tuple[float, float]:
-        """(x, y) in metres of a point in the frame of the area, x along side a."""
-        lat_c, lon_c = math.radians(area.latitude / 1e7), math.radians(area.longitude / 1e7)
-        lat_p, lon_p = math.radians(lat / 1e7), math.radians(lon / 1e7)
-        north = EARTH_RADIUS * (lat_p - lat_c)
-        east = EARTH_RADIUS * (lon_p - lon_c) * math.cos((lat_p + lat_c) / 2)
+        """
+        (x, y) in metres of a point in the frame of the area, x along side a. East /
+        North come from the local tangent plane at the area centre (ETSI EN 302 931,
+        recommended by EN 302 890-2 5.4.4).
+        """
+        east, north, _ = geodesy.local_tangent_plane(
+            (area.latitude / 1e7, area.longitude / 1e7, 0.0), (lat / 1e7, lon / 1e7, 0.0))
         theta = math.radians(area.angle)
         return (north * math.cos(theta) + east * math.sin(theta),
                 -north * math.sin(theta) + east * math.cos(theta))
@@ -840,11 +853,11 @@ class Router:
 
     @staticmethod
     def _distance_m(lat1: int, lon1: int, lat2: int, lon2: int) -> float:
-        """Euclidean distance in metres between two points (coordinates in 1/10 µdeg)."""
-        coord1 = (lat1 / 10_000_000, lon1 / 10_000_000)
-        coord2 = (lat2 / 10_000_000, lon2 / 10_000_000)
-        dx, dy = Router.calculate_distance(coord1, coord2)
-        return math.sqrt(dx * dx + dy * dy)
+        """
+        Distance (m) between two positions in 1/10 µdeg, on the WGS84 ellipsoid (PoTi
+        relative position, ETSI EN 302 890-2 6.3.3.1: better than 0,55 %).
+        """
+        return geodesy.distance_m(lat1 / 1e7, lon1 / 1e7, lat2 / 1e7, lon2 / 1e7)
 
     def gn_greedy_forwarding(
         self, dest_lat: int, dest_lon: int, traffic_class: TrafficClass
@@ -2229,10 +2242,45 @@ class Router:
             # (resolve_address_conflict).
             raise DADException("Duplicate Address Detected!")
 
-    def refresh_ego_position_vector(self, tpv: dict) -> None:
+    def update_from_poti_state(self, state: KinematicState) -> None:
         """
-        Refresh the ego position vector.
+        Refresh the ego position from a PoTi state: NF-SAP (long position vector) and
+        SF-SAP (altitude for the security header) views. Register it with
+        :meth:`flexstack.facilities.poti.Poti.add_callback`.
+        """
+        self.refresh_from_poti(state.network_position())
+        self.refresh_security_position(state.security_position())
+
+    def refresh_security_position(self, position: SecurityPosition) -> None:
+        """
+        Altitude for the security header's generationLocation (SF-SAP, Table 3). A position
+        without altitude (2D fix) keeps the last known one: IEEE 1609.2-2016 has no "unknown"
+        Elevation.
+        """
+        if position.altitude_m is not None:
+            self.ego_altitude_m = position.altitude_m
+
+    def refresh_from_poti(self, position: NetworkPosition) -> None:
+        """
+        Refresh the ego long position vector from the PoTi NF-SAP data (ETSI EN 302
+        890-2 Table 2), with the PAI of this router's ``itsGnPaiInterval``.
         """
         with self.ego_position_vector_lock:
+            self.ego_position_vector = LongPositionVector.from_poti(
+                position, self.ego_position_vector.gn_addr, float(self.mib.itsGnPaiInterval))
+
+    def refresh_ego_position_vector(self, tpv: dict) -> None:
+        """
+        Refresh the ego position vector from a gpsd TPV (deprecated adapter: use
+        :meth:`refresh_from_poti`). PAI (ETSI EN 302 636-4-1) is set when the semi-major
+        axis of the 95 % confidence ellipse is below ``itsGnPaiInterval / 2``; gpsd
+        epx / epy are per-axis 95 % estimates, scaled as in PoTi.
+        """
+        pai = False
+        if "epx" in tpv and "epy" in tpv:
+            semi_major = ConfidenceLevel.PERCENT_95_PER_AXIS.ellipse_95(
+                max(float(tpv["epx"]), float(tpv["epy"])))
+            pai = semi_major < self.mib.itsGnPaiInterval / 2
+        with self.ego_position_vector_lock:
             self.ego_position_vector = self.ego_position_vector.refresh_with_tpv_data(
-                tpv)
+                tpv).set_pai(pai)

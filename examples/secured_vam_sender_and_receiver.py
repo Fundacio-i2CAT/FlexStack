@@ -33,7 +33,7 @@ Run two terminals simultaneously to see cross-station VAM verification::
     # Terminal 2
     python examples/secured_vam_sender_and_receiver.py --at 2
 
-Each instance signs outgoing VAMs with its own AT while keeping both AT1 and AT2
+Each instance signs outgoing VAMs with its own AT while keeping every AT of the certificate directory
 in its :class:`~flexstack.security.certificate_library.CertificateLibrary` as
 *known* authorization tickets.  This allows every station to verify messages from
 either peer, regardless of whether the message carries a full certificate or only
@@ -63,6 +63,8 @@ References
 - ETSI TS 102 723-8 V1.1.1   – ITS-S security services (SN-SAP)
 """
 
+from __future__ import annotations
+
 import os
 import sys
 
@@ -79,6 +81,8 @@ import random
 import time
 import logging
 
+from flexstack.facilities.poti import (Poti, PositionMeasurement, StationGeometry, StationType,
+                                       SystemClock, TpvSource)
 from flexstack.facilities.local_dynamic_map.ldm_classes import ComparisonOperators
 from flexstack.facilities.vru_awareness_service.vam_transmission_management import DeviceDataProvider
 from flexstack.facilities.vru_awareness_service.vru_awareness_service import VRUAwarenessService
@@ -158,13 +162,27 @@ def _cert_path(name: str) -> str:
     return os.path.join(CERTS_DIR, name)
 
 
-def _check_cert_files() -> None:
+def _at_indices() -> "list[int]":
+    """Indices k of the ``at<k>.cert`` files in CERTS_DIR, sorted."""
+    names = os.listdir(CERTS_DIR) if os.path.isdir(CERTS_DIR) else []
+    return sorted(int(n[2:-5]) for n in names
+                  if n.startswith("at") and n.endswith(".cert") and n[2:-5].isdigit())
+
+
+def _positive_int(text: str) -> int:
+    """argparse type: an integer >= 1."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
+def _check_cert_files(at_index: int) -> None:
     """Exit with a helpful message if any required certificate file is missing."""
     required = [
         "root_ca.cert", "root_ca.pem",
         "aa.cert",      "aa.pem",
-        "at1.cert",     "at1.pem",
-        "at2.cert",     "at2.pem",
+        f"at{at_index}.cert", f"at{at_index}.pem",
     ]
     missing = [f for f in required if not os.path.isfile(_cert_path(f))]
     if missing:
@@ -199,15 +217,15 @@ def build_security_stack(at_index: int) -> tuple[SignService, VerifyService]:
     """
     Build and return a ``(SignService, VerifyService)`` pair for station *at_index*.
 
-    Both AT1 and AT2 are added to the certificate library so that each station
+    Every AT of the certificate directory is added to the certificate library so that each station
     can verify VAMs from either peer.
 
     Parameters
     ----------
     at_index:
-        Which Authorization Ticket this station owns (1 or 2).
+        Which Authorization Ticket (at<N>) this station owns.
     """
-    _check_cert_files()
+    _check_cert_files(at_index)
 
     backend = PythonECDSABackend()
 
@@ -218,16 +236,15 @@ def build_security_stack(at_index: int) -> tuple[SignService, VerifyService]:
     aa = Certificate().decode(open(_cert_path("aa.cert"), "rb").read(), issuer=root_ca)
 
     # Own AT and peer AT
-    peer_index = 2 if at_index == 1 else 1
     own_at = _load_at_as_own(backend, at_index, aa)
-    peer_at = _load_at_as_known(peer_index, aa)
+    peer_ats = [_load_at_as_known(k, aa) for k in _at_indices() if k != at_index]
 
     # ------------------------------------------------------------------
     cert_library = CertificateLibrary(
         ecdsa_backend=backend,
         root_certificates=[root_ca],
         aa_certificates=[aa],
-        at_certificates=[own_at, peer_at],
+        at_certificates=[own_at, *peer_ats],
     )
     cert_library.add_own_certificate(own_at)
 
@@ -337,14 +354,14 @@ def main() -> None:
     peer station until a ``KeyboardInterrupt`` is raised.
     """
     parser = argparse.ArgumentParser(
-        description="Secured VAM sender/receiver (select station 1 or 2 via --at)"
+        description="Secured VAM sender/receiver (select the station\'s AT via --at N)"
     )
     parser.add_argument(
         "--at",
-        type=int,
-        choices=[1, 2],
+        type=_positive_int,
         required=True,
-        help="Authorization Ticket index for this station (1 or 2)",
+        help="Authorization Ticket at<N>.cert / at<N>.pem this station signs with "
+             "(generate_certificate_chain.py --ats / --extend issues more)",
     )
     args = parser.parse_args()
 
@@ -356,6 +373,21 @@ def main() -> None:
         start_lat=POSITION_COORDINATES[0],
         start_lon=POSITION_COORDINATES[1],
     )
+
+    # PoTi entity of the station (ETSI EN 302 890-2): the simulated trajectory reaches it
+    # as gpsd TPV reports (TpvSource), as a real receiver would; every service takes
+    # its states.
+    geometry = StationGeometry(StationType.PEDESTRIAN, 0.5, 0.5, (0.0, 0.0, 0.0))
+    geometry = geometry.evolve(antenna=(*geometry.reference_in_box(), 0.0))
+    poti = Poti(geometry, SystemClock())
+    tpv_source = TpvSource()
+
+    def tpv_to_poti(tpv: dict) -> None:
+        measurement = tpv_source.report(tpv)
+        if isinstance(measurement, PositionMeasurement):
+            poti.update(measurement)
+
+    location_service.add_callback(tpv_to_poti)
 
     # Instantiate a GN router with security enabled
     mib = MIB(
@@ -372,7 +404,7 @@ def main() -> None:
         sign_service=sign_service,
         verify_service=verify_service,
     )
-    location_service.add_callback(gn_router.refresh_ego_position_vector)
+    poti.add_callback(gn_router.update_from_poti_state)
 
     # Instantiate a BTP router
     btp_router = BTPRouter(gn_router)
@@ -396,7 +428,6 @@ def main() -> None:
         ldm_service_type="Reactive",
         ldm_database_type="Dictionary",
     )
-    location_service.add_callback(ldm_location.location_service_callback)
 
     # Subscribe to LDM to print received VAMs
     register_resp: RegisterDataConsumerResp = ldm.if_ldm_4.register_data_consumer(
@@ -452,9 +483,7 @@ def main() -> None:
         cluster_support=True,
         own_vru_profile="pedestrian",
     )
-    location_service.add_callback(
-        vru_awareness_service.vam_transmission_management.location_service_callback
-    )
+    poti.add_callback(vru_awareness_service.vam_transmission_management.poti_callback)
 
     # Instantiate a Link Layer and start the main loop
     btp_router.freeze_callbacks()

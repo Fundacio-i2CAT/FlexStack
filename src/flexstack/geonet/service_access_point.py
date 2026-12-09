@@ -176,6 +176,14 @@ class TrafficClass:
         """
         return TrafficClass(scf=scf, channel_offload=self.channel_offload, tc_id=self.tc_id)
 
+    @staticmethod
+    def with_tc_id(tc_id: int) -> "TrafficClass":
+        """
+        A traffic class with TC ID ``tc_id`` (6 bits; ITS-G5: ETSI TS 103 836-4-2
+        Table 4 maps 0..3 to AC_VO, AC_VI, AC_BE, AC_BK), no SCF, no offload.
+        """
+        return TrafficClass(tc_id=tc_id & 0x3F)
+
     def set_tc_id(self, tc_id: int) -> "TrafficClass":
         """
         Set the traffic class identifier.

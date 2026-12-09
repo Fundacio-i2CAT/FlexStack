@@ -293,6 +293,11 @@ class DENProtocol:
         self.receiving: Dict[ActionId, _ReceivingEntry] = {}
         self.forwarding: Dict[ActionId, _ForwardingEntry] = {}
         self.ego_position: Optional[Tuple[int, int]] = None
+        # GN traffic class of the DENMs of requests without one (the request's
+        # "Traffic class" is optional, TS 103 831 6.2), and of KAF forwarding when
+        # the received packet's class is unknown; TS 103 831 leaves the priority
+        # to the PCI (6.3). Default TC ID 0.
+        self.default_traffic_class: TrafficClass = TrafficClass()
 
     def set_seed(self, seed: int) -> None:
         """Re-seed the KAF random delay generator (tests)."""
@@ -406,9 +411,11 @@ class DENProtocol:
 
     # ── Receiving ITS-S (clause 8.4) and KAF (clause 8.3) ──────────────────
 
+    # pylint: disable-next=too-many-arguments,too-many-positional-arguments
     def receive(self, denm: dict, now: int, area: Optional[Area] = None,
                 area_type: Optional[GeoBroadcastHST] = None,
-                ssp_consistent: bool = True) -> ReceptionOutcome:
+                ssp_consistent: bool = True,
+                traffic_class: Optional[TrafficClass] = None) -> ReceptionOutcome:
         """
         Receiving ITS-S operation for one decoded DENM (clause 8.4.2), followed by
         the KAF operation (clause 8.3.3) when KAF is enabled.
@@ -416,6 +423,9 @@ class DENProtocol:
         ``area`` / ``area_type`` are the GeoBroadcast destination area of the
         packet, used by KAF. ``ssp_consistent`` is the result of the SSP check
         of the signer (clause 6.2.2.2); True when security is not used.
+        ``traffic_class`` is the GN traffic class of the received packet: KAF
+        forwards with it, so a forwarded DENM keeps the originator's priority
+        (``default_traffic_class`` when None).
         """
         management = denm["denm"]["management"]
         action_id = ActionId.from_dict(management["actionId"])
@@ -451,11 +461,15 @@ class DENProtocol:
             outcome = ReceptionOutcome(True, action_id, state=state)
 
         if self.kaf_enabled:
-            self._kaf_receive(action_id, denm, now, area, area_type)
+            self._kaf_receive(action_id, denm, now, area, area_type,
+                              traffic_class if traffic_class is not None
+                              else self.default_traffic_class)
         return outcome
 
+    # pylint: disable-next=too-many-arguments,too-many-positional-arguments,too-many-locals
     def _kaf_receive(self, action_id: ActionId, denm: dict, now: int,
-                     area: Optional[Area], area_type: Optional[GeoBroadcastHST]) -> None:
+                     area: Optional[Area], area_type: Optional[GeoBroadcastHST],
+                     traffic_class: TrafficClass) -> None:
         """
         KAF operation upon reception (clause 8.3.3).
 
@@ -500,7 +514,8 @@ class DENProtocol:
         self.forwarding[action_id] = _ForwardingEntry(
             denm=regenerated, reference_time=reference_time, validity_expiry=f_validity,
             forwarding_timeout=timeout, next_forwarding=now + timeout, area=area,
-            area_type=area_type or GeoBroadcastHST.GEOBROADCAST_CIRCLE)
+            area_type=area_type or GeoBroadcastHST.GEOBROADCAST_CIRCLE,
+            traffic_class=traffic_class)
 
     def set_ego_position(self, latitude: int, longitude: int) -> None:
         """Own position (1/10 micro-degree), used by KAF to check the area."""
@@ -630,7 +645,7 @@ class DENProtocol:
         area = request.destination_area if request.destination_area is not None \
             else default_area(request.event_position)
         traffic_class = request.traffic_class if request.traffic_class is not None \
-            else TrafficClass()
+            else self.default_traffic_class
         entry = _OriginatingEntry(denm=denm, state=state, validity_expiry=expiry, area=area,
                                   area_type=request.destination_area_type,
                                   traffic_class=traffic_class,

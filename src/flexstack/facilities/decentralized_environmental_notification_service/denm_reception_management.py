@@ -165,7 +165,8 @@ class DENMReceptionManagement:
         with self.lock:
             outcome: ReceptionOutcome = self.protocol.receive(
                 denm, self._clock(), area=area, area_type=area_type,
-                ssp_consistent=ssp_consistent(btp_indication.gn_permissions, denm))
+                ssp_consistent=ssp_consistent(btp_indication.gn_permissions, denm),
+                traffic_class=btp_indication.gn_traffic_class)
         if self._on_timers_changed is not None:
             self._on_timers_changed()
         if not outcome.accepted:

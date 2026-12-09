@@ -13,6 +13,7 @@ from .cam_transmission_management import (
     VehicleData,
 )
 from ...btp.router import Router as BTPRouter
+from ...geonet.service_access_point import TrafficClass
 from .cam_coder import CAMCoder
 from .cam_reception_management import (
     CAMReceptionManagement,
@@ -77,14 +78,25 @@ class CooperativeAwarenessBasicService:
 
         self.logging.info("CA Basic Service initialised.")
 
-    def start(self) -> None:
+    def start(self, driven: bool = False) -> None:
         """
         Activate the CA service (§5.3.1 (CA_Activation)).
 
-        Starts the T_CheckCamGen timer in the transmission management.
+        Starts the T_CheckCamGen timer in the transmission management, unless
+        ``driven``: the owner (a discrete-event simulation, tests) then calls
+        :meth:`check_cam_generation` at every T_CheckCamGen expiry on its own
+        clock. Received CAMs are processed when BTP delivers them, in both modes.
         """
-        self.cam_transmission_management.start()
+        self.cam_transmission_management.start(driven=driven)
         self.logging.info("CA Basic Service started.")
+
+    def check_cam_generation(self, now_ms: int | None = None) -> bool:
+        """
+        T_CheckCamGen expiry at ``now_ms`` (Unix ms): evaluate the §6.1.2
+        conditions and send a CAM when one holds. True when a CAM was sent. See
+        :meth:`CAMTransmissionManagement.check_cam_generation`.
+        """
+        return self.cam_transmission_management.check_cam_generation(now_ms)
 
     def stop(self) -> None:
         """
@@ -110,3 +122,16 @@ class CooperativeAwarenessBasicService:
         :class:`~flexstack.management.dcc_entity.DccEntity` listener target.
         """
         self.cam_transmission_management.set_t_gen_cam_dcc(t_gen_cam_dcc_ms)
+
+    def set_traffic_class(self, traffic_class: TrafficClass) -> None:
+        """
+        Set the GN traffic class of the CAMs (default TC ID 2, ``pCamTrafficClass``
+        of the C2C-CC Basic System Profile). On ITS-G5 it selects the EDCA access
+        category (ETSI TS 103 836-4-2 Table 4); on C-V2X the PPPP (TC ID + 1).
+        """
+        self.cam_transmission_management.set_traffic_class(traffic_class)
+
+    @property
+    def traffic_class(self) -> TrafficClass:
+        """GN traffic class of the CAMs."""
+        return self.cam_transmission_management.traffic_class

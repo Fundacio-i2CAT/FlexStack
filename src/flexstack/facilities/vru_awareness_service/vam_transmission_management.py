@@ -23,6 +23,9 @@ from ...utils.time_service import TimeService
 from ..ca_basic_service.cam_transmission_management import CooperativeAwarenessMessage, GenerationDeltaTime
 from ...security.security_profiles import SecurityProfile
 from . import vam_constants
+from .vam_poti import apply_poti_state
+from ..ca_basic_service.cam_poti import tpv_of
+from ..poti.state import KinematicState
 from .vru_clustering import VBSClusteringManager
 
 
@@ -570,6 +573,9 @@ class VAMTransmissionManagement:
         self.device_data_provider = device_data_provider
         self.vru_basic_service_ldm = vru_basic_service_ldm
         self.vam_coder = vam_coder
+        # GN traffic class of the VAMs (TS 103 300-3 leaves the priority to
+        # the PCI); default TC ID 0.
+        self.traffic_class: TrafficClass = TrafficClass()
         self.clustering_manager: VBSClusteringManager | None = clustering_manager
         # self.T_Genvam_DCC = T_GenvamMin We don't have a DCC yet.
         self.t_genvam = vam_constants.T_GENVAMMIN
@@ -650,7 +656,25 @@ class VAMTransmissionManagement:
         vam_to_send.fullfill_with_device_data(self.device_data_provider)
         vam_to_send.fullfill_with_tpv_data(tpv)
         self.logging.debug("Fullfilled VAM with TPV data %s", tpv)
+        self._evaluate_and_maybe_send(vam_to_send, tpv)
 
+    def poti_callback(self, state: KinematicState) -> None:
+        """
+        :meth:`location_service_callback` with the position and time from the PoTi
+        entity (ETSI EN 302 890-2 5.5.5): the VAM carries the reference position, time
+        and 95 % confidences of the state
+        (:func:`~flexstack.facilities.vru_awareness_service.vam_poti.apply_poti_state`).
+        Register it with :meth:`flexstack.facilities.poti.Poti.add_callback`.
+        """
+        tpv = tpv_of(state)
+        vam_to_send = VAMMessage()
+        vam_to_send.fullfill_with_device_data(self.device_data_provider)
+        vam_to_send.fullfill_with_tpv_data(tpv)
+        apply_poti_state(vam_to_send.vam, state)
+        self._evaluate_and_maybe_send(vam_to_send, tpv)
+
+    def _evaluate_and_maybe_send(self, vam_to_send: "VAMMessage", tpv: dict) -> None:
+        """Generation conditions of clause 6.4.1 for the VAM built from ``tpv``."""
         # Suppress individual VAMs when passive (clustering state machine).
         if (
             self.clustering_manager is not None
@@ -778,7 +802,7 @@ class VAMTransmissionManagement:
             destination_port=2018,
             gn_packet_transport_type=PacketTransportType(),
             communication_profile=CommunicationProfile.UNSPECIFIED,
-            traffic_class=TrafficClass(),
+            traffic_class=self.traffic_class,
             security_profile=SecurityProfile.VRU_AWARENESS_MESSAGE,
             its_aid=638,
             data=data,

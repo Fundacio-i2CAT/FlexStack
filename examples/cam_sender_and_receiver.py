@@ -8,7 +8,10 @@ if _src_dir not in sys.path:
 
 # Configure logging
 import random
+import threading
 import time
+from flexstack.facilities.poti import (Poti, StaticSource, StationGeometry, StationType,
+                                       SystemClock)
 from flexstack.facilities.local_dynamic_map.ldm_classes import ComparisonOperators
 from flexstack.facilities.ca_basic_service.cam_transmission_management import (
     VehicleData,
@@ -35,7 +38,6 @@ from flexstack.facilities.local_dynamic_map.ldm_classes import (
     TimestampIts,
 )
 from flexstack.facilities.local_dynamic_map.factory import LDMFactory
-from flexstack.utils.static_location_service import ThreadStaticLocationService
 from flexstack.btp.router import Router as BTPRouter
 from flexstack.geonet.gn_address import GNAddress, M, ST, MID
 from flexstack.geonet.mib import GnIfType, MIB
@@ -75,9 +77,20 @@ STATION_ID = random.randint(1, 2147483647)
 
 def main():
     # Instantiate a Location Service
-    location_service = ThreadStaticLocationService(
-        period=1000, latitude=POSITION_COORDINATES[0], longitude=POSITION_COORDINATES[1]
-    )
+    # PoTi entity of the station (ETSI EN 302 890-2), fed with the static position every
+    # second (StaticSource); every service takes its states.
+    geometry = StationGeometry(StationType.PASSENGER_CAR, 4.5, 1.8, (0.0, 0.0, 0.0))
+    geometry = geometry.evolve(antenna=(*geometry.reference_in_box(), 0.0))
+    poti = Poti(geometry, SystemClock())
+    static_source = StaticSource(POSITION_COORDINATES[0], POSITION_COORDINATES[1])
+    poti_stop = threading.Event()
+
+    def feed_poti() -> None:
+        poti.update(static_source.measure())
+        while not poti_stop.wait(1.0):
+            poti.update(static_source.measure())
+
+    poti_thread = threading.Thread(target=feed_poti, daemon=True)
 
     # Instantiate a GN router
     mib = MIB(
@@ -89,7 +102,7 @@ def main():
         ),
     )
     gn_router = GNRouter(mib=mib, sign_service=None)
-    location_service.add_callback(gn_router.refresh_ego_position_vector)
+    poti.add_callback(gn_router.update_from_poti_state)
 
     # Instantiate a BTP router
     btp_router = BTPRouter(gn_router)
@@ -100,7 +113,7 @@ def main():
         latitude=int(POSITION_COORDINATES[0]*10**7),
         longitude=int(POSITION_COORDINATES[1]*10**7),
     )
-    
+
     ldm_area = GeometricArea(
         circle=Circle(
             radius=5000,  # 5 km radius
@@ -115,7 +128,6 @@ def main():
         ldm_service_type="Reactive",
         ldm_database_type="Dictionary",
     )
-    location_service.add_callback(ldm_location.location_service_callback)
 
     # Subscribe to LDM
     register_data_consumer_reponse: RegisterDataConsumerResp = (
@@ -172,9 +184,9 @@ def main():
         vehicle_data=vehicle_data,
         ldm=ldm,
     )
-    location_service.add_callback(
-        ca_basic_service.cam_transmission_management.location_service_callback)
+    poti.add_callback(ca_basic_service.cam_transmission_management.poti_callback)
     ca_basic_service.start()
+    poti_thread.start()
 
     # Instantiate a Link Layer
     btp_router.freeze_callbacks()
@@ -191,10 +203,10 @@ def main():
             time.sleep(1)
     except KeyboardInterrupt:
         print("Exiting...")
-    
+
     ca_basic_service.stop()
-    location_service.stop_event.set()
-    location_service.location_service_thread.join()
+    poti_stop.set()
+    poti_thread.join()
     link_layer.sock.close()
 
 if __name__ == "__main__":

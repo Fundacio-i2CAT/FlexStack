@@ -8,6 +8,8 @@ examples/certs/
 
 # C extensions
 *.so
+# ...except the prebuilt cv2xlinklayer modules the package ships (cv2xlinklayerlibrary)
+!src/flexstack/linklayer/prebuilt/*/cv2xlinklayer.so
 
 # Distribution / packaging
 .Python
@@ -176,3 +178,5 @@ storage.json
 *.txt
 acceptance_tests/
 examples/pki_certs/
+# CV2XLinkLayerLibrary (separate repository with Qualcomm / Cohda files)
+cv2xlinklayerlibrary/

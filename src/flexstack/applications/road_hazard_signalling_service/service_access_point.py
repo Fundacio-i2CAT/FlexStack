@@ -3,7 +3,10 @@ from typing import TYPE_CHECKING
 from dataclasses import dataclass, field
 from enum import Enum
 from ...facilities.local_dynamic_map.ldm_classes import ReferencePosition, TimestampIts
+from ...facilities.ca_basic_service.cam_poti import ALTITUDE_CONFIDENCE_NAMES
+from ...facilities.poti import units as poti_units
 if TYPE_CHECKING:
+    from ...facilities.poti.state import KinematicState
     from .emergency_vehicle_approaching_service import (
         EmergencyVehicleApproachingService,
     )
@@ -115,6 +118,50 @@ class DENRequest:
     # Longitudinal Collision Risk Warning specific data elements
     lcrw_cause_code: str | None = None
     lcrw_subcause_code: int | None = None
+    # Detection zone (TS 103 831 6.1.3.3, Annex A; EN 302 890-2 5.4.4): the originating
+    # station's recent trajectory up to the detection, newest first (absolute
+    # flexstack.facilities.poti.Waypoint objects, e.g. the DEN service's recorded
+    # history): the first path of detectionZonesToEventPosition, relative to the event
+    # position and detection time. Empty: one point at the event position.
+    trace: list = field(default_factory=list)
+
+    @staticmethod
+    def from_poti(state: "KinematicState", **changes) -> "DENRequest":
+        """
+        A request for an event at the station's current position and time, from its PoTi
+        state (EN 302 890-2 5.5.5: the application asks PoTi for the position and time to
+        estimate the event position and detection time): detection time, event position
+        with its 95 % confidence ellipse and altitude confidence, heading and speed.
+        ``changes`` set the other fields (cause code, period, ...).
+        """
+        c = state.confidence
+        if c.horizontal is not None:
+            major, minor, orientation = c.horizontal.to_cdd()
+        else:
+            major = minor = poti_units.SEMI_AXIS_LENGTH_UNAVAILABLE
+            orientation = poti_units.ANGLE_UNAVAILABLE
+        event_position = {
+            "latitude": poti_units.latitude(state.latitude_deg),
+            "longitude": poti_units.longitude(state.longitude_deg),
+            "positionConfidenceEllipse": {
+                "semiMajorConfidence": major,
+                "semiMinorConfidence": minor,
+                "semiMajorOrientation": orientation,
+            },
+            "altitude": {
+                "altitudeValue": poti_units.altitude(state.altitude_m),
+                "altitudeConfidence": ALTITUDE_CONFIDENCE_NAMES[
+                    poti_units.altitude_confidence(c.vertical_m)],
+            },
+        }
+        fields = {
+            "detection_time": state.timestamp.timestamp_its_millis(),
+            "event_position": event_position,
+            "heading": poti_units.wgs84_angle(state.heading_deg),
+            "rhs_event_speed": poti_units.speed_value(state.horizontal_speed_mps),
+        }
+        fields.update(changes)
+        return DENRequest(**fields)
 
     @staticmethod
     def with_emergency_vehicle_approaching(

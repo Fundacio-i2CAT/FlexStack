@@ -1,3 +1,13 @@
+"""
+Location Service: fan-out of gpsd TPV dicts to callbacks.
+
+**Deprecated**: position and time now come from the PoTi entity
+(:mod:`flexstack.facilities.poti`, ETSI EN 302 890-2), which adds the reference
+position, 95 % confidences and reliability; the services take its states
+(``poti_callback`` / ``update_from_poti_state``). This service remains as an adapter
+and will be removed in a later version. Mirrors rustflexstack
+``facilities::location_service``.
+"""
 from __future__ import annotations
 from collections.abc import Callable
 

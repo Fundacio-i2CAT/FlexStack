@@ -1,4 +1,6 @@
 import unittest
+
+from flexstack.facilities.poti import ItsTimestamp
 from unittest.mock import MagicMock, patch
 
 
@@ -893,19 +895,36 @@ class TestPathHistory(unittest.TestCase):
     def test_get_path_history_returns_relative_delta(self, _mock_time):
         ctm, _, _, _ = _make_ctm()
         # Manually add a history point
-        ctm._path_history = [(41.0001, 2.0, 999_000_000)]  # 0.0001° north
+        t_tpv = ItsTimestamp.parse_iso8601_utc("2020-01-01T00:00:00Z")
+        ctm._path_history = [(41.0001, 2.0, t_tpv.add_micros(-1_000_000))]  # 0.0001° north, 1 s before
         tpv = _make_tpv(lat=41.0, lon=2.0)
         result = ctm._get_path_history(tpv)
         self.assertEqual(len(result), 1)
         # delta_lat = round((41.0001 - 41.0) * 10_000_000) = 1000
         self.assertEqual(result[0]["pathPosition"]["deltaLatitude"], 1000)
         self.assertEqual(result[0]["pathPosition"]["deltaLongitude"], 0)
+        self.assertEqual(result[0]["pathDeltaTime"], 100, "1 s")
+
+    @patch("flexstack.facilities.ca_basic_service.cam_transmission_management.TimeService.time",
+           return_value=1000.0)
+    def test_path_history_is_chained(self, _mock_time):
+        """
+        Each PathPoint is relative to the previous one (CDD Path), not to the current
+        position: three CAMs 0,0001 degree apart give two steps of 1000.
+        """
+        ctm, _, _, _ = _make_ctm()
+        t = ItsTimestamp.parse_iso8601_utc("2020-01-01T00:00:00Z")
+        ctm._path_history = [(41.0002, 2.0, t.add_micros(-2_000_000)),
+                             (41.0001, 2.0, t.add_micros(-1_000_000))]
+        result = ctm._get_path_history(_make_tpv(lat=41.0, lon=2.0))
+        self.assertEqual([(p["pathPosition"]["deltaLatitude"], p["pathDeltaTime"]) for p in result],
+                         [(1000, 100), (1000, 100)])
 
     @patch("flexstack.facilities.ca_basic_service.cam_transmission_management.TimeService.time",
            return_value=1000.0)
     def test_path_history_empty_without_lat_lon(self, _mock_time):
         ctm, _, _, _ = _make_ctm()
-        ctm._path_history = [(41.0, 2.0, 999_000)]
+        ctm._path_history = [(41.0, 2.0, ItsTimestamp.from_tai_micros(999_000_000))]
         result = ctm._get_path_history({"track": 90.0})  # no lat/lon
         self.assertEqual(result, [])
 
@@ -914,7 +933,8 @@ class TestPathHistory(unittest.TestCase):
     def test_path_history_capped_at_23_entries(self, _mock_time):
         ctm, _, _, _ = _make_ctm()
         ctm._path_history = [
-            (41.0 + i * 0.000001, 2.0, 900_000 + i * 1000) for i in range(30)]
+            (41.0 + i * 0.000001, 2.0, ItsTimestamp.from_tai_micros(900_000_000 + i * 1_000_000))
+            for i in range(30)]
         tpv = _make_tpv(lat=41.0, lon=2.0)
         result = ctm._get_path_history(tpv)
         self.assertLessEqual(len(result), 23)

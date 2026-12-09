@@ -67,6 +67,25 @@ class TestDecentralizedEnvironmentalNotificationService(unittest.TestCase):
         service.process_timers(reference + 100)
         self.assertEqual(btp_router.btp_data_request.call_count, 2)
 
+    def test_driven_service_timers_on_the_owner_clock(self):
+        """
+        Without the scheduler, repetitions only when the owner calls process_timers
+        at next_deadline on the service clock. Mirrors the Rust test
+        driven_service_timers_and_reception_on_the_owner_clock (reception is
+        synchronous here: BTP calls the reception callback).
+        """
+        clock = [694_310_405_000]
+        service, btp_router = self.make(start_scheduler=False, clock=lambda: clock[0])
+        service.trigger_denm(request(repetition_interval=100, repetition_duration=1000,
+                                     detection_time=clock[0]))
+        self.assertEqual(btp_router.btp_data_request.call_count, 1)
+        self.assertEqual(service.next_deadline(), 694_310_405_100)
+        service.process_timers()
+        self.assertEqual(btp_router.btp_data_request.call_count, 1, "not due on the service clock")
+        clock[0] = 694_310_405_100
+        service.process_timers()
+        self.assertEqual(btp_router.btp_data_request.call_count, 2, "repetition at the deadline")
+
     def test_update_and_terminate(self):
         service, btp_router = self.make(start_scheduler=False)
         result = service.trigger_denm(request())

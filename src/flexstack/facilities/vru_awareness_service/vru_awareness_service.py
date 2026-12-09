@@ -5,6 +5,7 @@ from ..local_dynamic_map.ldm_classes import AccessPermission
 from .vam_ldm_adaptation import VRUBasicServiceLDM
 from .vam_transmission_management import VAMTransmissionManagement, DeviceDataProvider
 from ...btp.router import Router as BTPRouter
+from ...geonet.service_access_point import TrafficClass
 from .vam_coder import VAMCoder
 from .vam_reception_management import VAMReceptionManagement
 from .vru_clustering import VBSClusteringManager
@@ -94,3 +95,15 @@ class VRUAwarenessService:
         )
 
         self.logging.info("VRU Basic Service Started!")
+
+    def set_traffic_class(self, traffic_class: TrafficClass) -> None:
+        """
+        Set the GN traffic class of the VAMs (default TC ID 0). On ITS-G5 it
+        selects the EDCA access category (ETSI TS 103 836-4-2 Table 4).
+        """
+        self.vam_transmission_management.traffic_class = traffic_class
+
+    @property
+    def traffic_class(self) -> TrafficClass:
+        """GN traffic class of the VAMs."""
+        return self.vam_transmission_management.traffic_class

@@ -22,18 +22,22 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from dataclasses import replace
 from typing import Callable, Optional
 
 from ...utils.time_service import TimeService
 from ..ca_basic_service.cam_transmission_management import VehicleData
 from ...geonet.service_access_point import (
-    GeoBroadcastHST, HeaderType, PacketTransportType, TrafficClass,
+    GeoBroadcastHST, HeaderType, PacketTransportType,
 )
 from .denm_coder import DENMCoder
 from ...btp.router import Router as BTPRouter
 from ...btp.service_access_point import BTPDataRequest, CommonNH, CommunicationProfile
 from ...security.security_profiles import SecurityProfile
 from .denm_ssp import permissions_bitmap
+from ..poti import units as poti_units
+from ..poti.path import PathHistory, Waypoint, chained_path
+from ..poti.time import ItsTimestamp
 from ...applications.road_hazard_signalling_service.service_access_point import (
     DENRequest,
 )
@@ -58,6 +62,38 @@ _TRAFFIC_DIRECTION = {
     "downstreamTraffic": "sameAsReferenceDirection-downstreamOfReferencePosition",
     "oppositeTraffic": "oppositeToReferenceDirection",
 }
+
+
+#: Maximum points of a Path (CDD).
+PATH_MAX_POINTS = 40
+#: Minimum spacing (m) of the recorded trajectory points.
+TRACE_MIN_SPACING_M = 5.0
+#: Recorded trajectory points: the maximum of a CDD Path.
+TRACE_MAX_POINTS = 40
+
+
+def _detection_zone(request: DENRequest) -> list:
+    """
+    The first path of detectionZonesToEventPosition (TS 103 831 6.1.3.3, Annex A) from
+    the request's trajectory: the point closest in time to the event first, relative to
+    the event position at the detection time, each next one relative to the previous
+    point, all with travel times when the instants are known
+    (:func:`~flexstack.facilities.poti.path.chained_path`); without a trajectory, one point
+    at the event position.
+    """
+    position = request.event_position or {}
+    detection = (ItsTimestamp.from_timestamp_its_millis(request.detection_time)
+                 if request.detection_time else None)
+    reference = Waypoint(detection,
+                         poti_units.latitude_deg(position.get("latitude", 0)) or 0.0,
+                         poti_units.longitude_deg(position.get("longitude", 0)) or 0.0)
+    points = [Waypoint(w.time, w.latitude_deg, w.longitude_deg) for w in request.trace]
+    with_time = all(w.time is not None for w in points)
+    steps = chained_path(reference, points, PATH_MAX_POINTS, with_time)
+    if not steps:
+        return [{"pathPosition": {"deltaLatitude": 0, "deltaLongitude": 0,
+                                  "deltaAltitude": poti_units.DELTA_ALTITUDE_UNAVAILABLE}}]
+    return [step.to_path_point() for step in steps]
 
 
 def _transmission_interval(interval_ms: int) -> int:
@@ -143,17 +179,7 @@ class DecentralizedEnvironmentalNotificationMessage:
                 "value": request.heading,
                 "confidence": request.confidence,
             },
-            "detectionZonesToEventPosition": [
-                [
-                    {
-                        "pathPosition": {
-                            "deltaLatitude": 131072,
-                            "deltaLongitude": 131072,
-                            "deltaAltitude": 12800,
-                        }
-                    }
-                ]
-            ],
+            "detectionZonesToEventPosition": [_detection_zone(request)],
         }
 
     def fullfill_with_collision_risk_warning(self, request: DENRequest) -> None:
@@ -174,17 +200,7 @@ class DecentralizedEnvironmentalNotificationMessage:
             },
         }
         self.denm["denm"]["location"] = {
-            "detectionZonesToEventPosition": [
-                [
-                    {
-                        "pathPosition": {
-                            "deltaLatitude": 131072,
-                            "deltaLongitude": 131072,
-                            "deltaAltitude": 12800,
-                        }
-                    }
-                ]
-            ],
+            "detectionZonesToEventPosition": [_detection_zone(request)],
         }
 
     def fullfill_with_vehicle_data(self, vehicle_data: VehicleData) -> None:
@@ -252,6 +268,23 @@ class DENMTransmissionManagement:
         self._on_timers_changed = on_timers_changed
         self._clock: Callable[[], int] = clock if clock is not None \
             else (lambda: int(TimeService.timestamp_its()))
+        #: The station's recent trajectory, from its PoTi states, for the detection zone
+        #: of the DENMs it triggers (TS 103 831 6.1.3.3).
+        self.trajectory = PathHistory(TRACE_MIN_SPACING_M, TRACE_MAX_POINTS)
+
+    def recent_trajectory(self, until: Optional[ItsTimestamp] = None) -> list:
+        """The recorded trajectory, newest first, up to ``until`` when given."""
+        with self.lock:
+            return self.trajectory.newest_first(until)
+
+    def _with_trace(self, request: DENRequest) -> DENRequest:
+        """``request`` with the recorded trajectory up to its detection time as trace,
+        unless it has one."""
+        if request.trace:
+            return request
+        until = (ItsTimestamp.from_timestamp_its_millis(request.detection_time)
+                 if request.detection_time else None)
+        return replace(request, trace=self.recent_trajectory(until))
 
     # ── Standard application requests (clause 5.3.1) ──────────────────────
 
@@ -283,6 +316,7 @@ class DENMTransmissionManagement:
         ``denm_interval`` ms for ``time_period`` ms (DENM repetition, clause
         6.1.2.3), with transmissionInterval set so receivers may keep it alive.
         """
+        denm_request = self._with_trace(denm_request)
         message = DecentralizedEnvironmentalNotificationMessage()
         message.fullfill_with_vehicle_data(self.vehicle_data)
         message.fullfill_with_denrequest(denm_request)
@@ -296,6 +330,7 @@ class DENMTransmissionManagement:
 
     def send_collision_risk_warning_denm(self, denm_request: DENRequest) -> DENResult:
         """Longitudinal Collision Risk Warning: a single new DENM, no repetition."""
+        denm_request = self._with_trace(denm_request)
         message = DecentralizedEnvironmentalNotificationMessage()
         message.fullfill_with_vehicle_data(self.vehicle_data)
         message.fullfill_with_collision_risk_warning(denm_request)
@@ -344,4 +379,5 @@ class DENMTransmissionManagement:
         position = denm_to_send.denm["denm"]["management"]["eventPosition"]
         area = default_area(position)
         self.transmit(OutgoingDENM(denm_to_send.denm, area,
-                                   GeoBroadcastHST.GEOBROADCAST_CIRCLE, TrafficClass()))
+                                   GeoBroadcastHST.GEOBROADCAST_CIRCLE,
+                                   self.protocol.default_traffic_class))

@@ -102,6 +102,8 @@ if _SRC_DIR not in sys.path:
 # ---------------------------------------------------------------------------
 # FlexStack imports
 # ---------------------------------------------------------------------------
+from flexstack.facilities.poti import (Poti, PositionMeasurement, StationGeometry, StationType,
+                                       SystemClock, TpvSource)
 from flexstack.facilities.ca_basic_service.ca_basic_service import (
     CooperativeAwarenessBasicService,
 )
@@ -441,6 +443,21 @@ def run_its_station(
         start_lon=POSITION_COORDINATES[1],
     )
 
+    # PoTi entity of the station (ETSI EN 302 890-2): the simulated trajectory reaches it
+    # as gpsd TPV reports (TpvSource), as a real receiver would; every service takes
+    # its states.
+    geometry = StationGeometry(StationType.PASSENGER_CAR, 4.5, 1.8, (0.0, 0.0, 0.0))
+    geometry = geometry.evolve(antenna=(*geometry.reference_in_box(), 0.0))
+    poti = Poti(geometry, SystemClock())
+    tpv_source = TpvSource()
+
+    def tpv_to_poti(tpv: dict) -> None:
+        measurement = tpv_source.report(tpv)
+        if isinstance(measurement, PositionMeasurement):
+            poti.update(measurement)
+
+    location_service.add_callback(tpv_to_poti)
+
     mib = MIB(
         itsGnIfType=GnIfType.ITS_G5,
         itsGnLocalGnAddr=GNAddress(
@@ -455,7 +472,7 @@ def run_its_station(
         sign_service=sign_service,
         verify_service=verify_service,
     )
-    location_service.add_callback(gn_router.refresh_ego_position_vector)
+    poti.add_callback(gn_router.update_from_poti_state)
 
     btp_router = BTPRouter(gn_router)
     gn_router.register_indication_callback(btp_router.btp_data_indication)
@@ -473,7 +490,6 @@ def run_its_station(
         ldm_service_type="Reactive",
         ldm_database_type="Dictionary",
     )
-    location_service.add_callback(ldm_location.location_service_callback)
 
     # LDM subscription — print received CAMs from other stations
     register_resp: RegisterDataConsumerResp = ldm.if_ldm_4.register_data_consumer(
@@ -534,9 +550,7 @@ def run_its_station(
         vehicle_data=vehicle_data,
         ldm=ldm,
     )
-    location_service.add_callback(
-        ca_basic_service.cam_transmission_management.location_service_callback
-    )
+    poti.add_callback(ca_basic_service.cam_transmission_management.poti_callback)
 
     # Link layer + start
     btp_router.freeze_callbacks()

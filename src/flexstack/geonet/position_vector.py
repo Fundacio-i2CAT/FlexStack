@@ -6,6 +6,9 @@ from ..utils.time_service import (
     ELAPSED_SECONDS,
     ELAPSED_MILLISECONDS,
 )
+from ..facilities.poti import units as poti_units
+from ..facilities.poti.state import NetworkPosition
+from ..facilities.poti.time import ItsTimestamp
 from .exceptions import DecodeError
 from .gn_address import GNAddress
 
@@ -31,6 +34,11 @@ class TST:
     """
 
     msec: int = 0
+
+    @classmethod
+    def from_its_timestamp(cls, t: ItsTimestamp) -> "TST":
+        """TST of an ITS time instant: TimestampIts mod 2**32 (EN 302 636-4-1)."""
+        return cls(msec=t.tst_millis())
 
     @classmethod
     def set_in_normal_timestamp_seconds(cls, utc_timestamp_seconds: float) -> "TST":
@@ -282,6 +290,28 @@ class LongPositionVector:
     pai: bool = False
     s: int = 0
     h: int = 0
+
+    @classmethod
+    def from_poti(cls, position: NetworkPosition, gn_addr: GNAddress,
+                  its_gn_pai_interval_m: float) -> "LongPositionVector":
+        """
+        The long position vector of ``gn_addr`` from the PoTi NF-SAP data (ETSI EN 302
+        890-2 Table 2): position of reference point 0, TST from the instant of the state
+        (TimestampIts mod 2**32), speed (0,01 m/s, 15 bits) and heading (0,1 degree), and
+        PAI set when the horizontal confidence is below ``itsGnPaiInterval / 2``
+        (:meth:`NetworkPosition.pai`).
+        """
+        speed = 0 if position.speed_mps is None else min(int(max(position.speed_mps, 0.0) / 0.01), 0x7FFF)
+        heading = 0 if position.heading_deg is None else int((position.heading_deg % 360.0) * 10) % 3600
+        return cls(
+            gn_addr=gn_addr,
+            tst=TST.from_its_timestamp(position.timestamp),
+            latitude=poti_units.latitude(position.latitude_deg),
+            longitude=poti_units.longitude(position.longitude_deg),
+            pai=position.pai(its_gn_pai_interval_m),
+            s=speed,
+            h=heading,
+        )
 
     def set_gn_addr(self, gn_addr: GNAddress) -> "LongPositionVector":
         """

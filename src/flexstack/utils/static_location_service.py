@@ -3,6 +3,7 @@ import time
 import asyncio
 import datetime
 from .location_service import LocationService
+from .time_service import TimeService
 
 
 def generate_tpv_dict(current_utc_timestamp: float, latitude: float, longitude: float) -> dict:
@@ -60,9 +61,7 @@ def generate_tpv_dict_with_current_timestamp(latitude: float, longitude: float) 
     dict
         A dictionary containing the TPV data.
     """
-    current_utc_timestamp = datetime.datetime.now(
-        datetime.timezone.utc).timestamp()
-    return generate_tpv_dict(current_utc_timestamp, latitude, longitude)
+    return generate_tpv_dict(TimeService.time(), latitude, longitude)
 
 
 class AsyncStaticLocationService(LocationService):

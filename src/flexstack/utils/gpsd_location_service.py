@@ -4,6 +4,10 @@ Location Service Module
 This module contains the LocationService class, which is used to get the current
 location from a GPSD server.
 
+**Deprecated**: feed its TPV reports to the PoTi gpsd source
+(:class:`flexstack.facilities.poti.TpvSource`), which keeps the gpsd error estimates as
+confidences. This service remains as an adapter.
+
 Usage:
     from location_service import LocationService
 

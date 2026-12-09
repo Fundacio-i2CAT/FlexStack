@@ -27,9 +27,12 @@ from ...utils.time_service import TimeService
 from .denm_coder import DENMCoder
 from .denm_transmission_management import DENMTransmissionManagement, VehicleData
 from ...btp.router import Router as BTPRouter
+from ...geonet.service_access_point import TrafficClass
 from .denm_reception_management import DENMReceptionManagement, ReceivedDENM
 from ..local_dynamic_map.ldm_facility import LDMFacility
 from .den_protocol import ActionId, DENMRequest, DENProtocol, DENResult
+from ..poti import units as poti_units
+from ..poti.path import Waypoint
 
 _MAX_IDLE_WAIT_S = 1.0
 
@@ -53,6 +56,9 @@ class DecentralizedEnvironmentalNotificationService:
     start_scheduler : bool
         Start the timer thread (DENM repetition, KAF, table expiry). Tests that
         drive the protocol timers manually pass False.
+    traffic_class : TrafficClass, optional
+        GN traffic class of the DENMs whose request has none (default TC ID 0).
+        On ITS-G5 it selects the EDCA access category (ETSI TS 103 836-4-2 Table 4).
     clock : callable, optional
         Time source of the service (TimestampIts, ms); the system time when None.
 
@@ -70,6 +76,7 @@ class DecentralizedEnvironmentalNotificationService:
         self, btp_router: BTPRouter, vehicle_data: VehicleData, ldm: LDMFacility | None = None,
         kaf_enabled: bool = False, start_scheduler: bool = True,
         *, clock: Optional[Callable[[], int]] = None,
+        traffic_class: Optional[TrafficClass] = None,
     ) -> None:
         self.logging = logging.getLogger("denm_service")
 
@@ -85,6 +92,8 @@ class DecentralizedEnvironmentalNotificationService:
         self._thread: Optional[threading.Thread] = None
         self.protocol = DENProtocol(vehicle_data.station_id, vehicle_data.station_type,
                                     kaf_enabled=kaf_enabled, validate=self.denm_coder.validate)
+        if traffic_class is not None:
+            self.protocol.default_traffic_class = traffic_class
         self.denm_transmission_management = DENMTransmissionManagement(
             btp_router=btp_router,
             denm_coder=self.denm_coder,
@@ -136,6 +145,37 @@ class DecentralizedEnvironmentalNotificationService:
         with self.lock:
             self.protocol.set_ego_position(latitude, longitude)
 
+    def set_traffic_class(self, traffic_class: TrafficClass) -> None:
+        """
+        Set the GN traffic class of the DENMs whose request has none; a
+        request's own class still wins.
+        """
+        with self.lock:
+            self.protocol.default_traffic_class = traffic_class
+
+    @property
+    def traffic_class(self) -> TrafficClass:
+        """GN traffic class of the DENMs whose request has none."""
+        with self.lock:
+            return self.protocol.default_traffic_class
+
+    def set_ego_position_from_poti(self, state) -> None:
+        """
+        :meth:`set_ego_position` from the station's PoTi state (EN 302 890-2 5.5.5); the
+        state is also recorded in the station's trajectory (DENM traces).
+        """
+        with self.lock:
+            self.denm_transmission_management.trajectory.record(Waypoint.of(state))
+        self.set_ego_position(poti_units.latitude(state.latitude_deg),
+                              poti_units.longitude(state.longitude_deg))
+
+    def recent_trajectory(self, until=None) -> list:
+        """
+        The station's recorded trajectory (from :meth:`set_ego_position_from_poti`),
+        newest first, up to ``until`` (ItsTimestamp) when given.
+        """
+        return self.denm_transmission_management.recent_trajectory(until)
+
     # ── Scheduler ──────────────────────────────────────────────────────────
 
     def start(self) -> None:
@@ -155,6 +195,15 @@ class DecentralizedEnvironmentalNotificationService:
         if self._thread is not None:
             self._thread.join(timeout=2)
             self._thread = None
+
+    def next_deadline(self) -> Optional[int]:
+        """
+        Earliest pending protocol timer (TimestampIts ms): repetition, KAF, validity
+        of originated and received events. With ``start_scheduler=False`` the owner
+        (a discrete-event simulation, tests) calls :meth:`process_timers` then.
+        """
+        with self.lock:
+            return self.protocol.next_deadline()
 
     def process_timers(self, now: Optional[int] = None) -> None:
         """Fire the expired protocol timers at ``now`` (TimestampIts ms) and send."""

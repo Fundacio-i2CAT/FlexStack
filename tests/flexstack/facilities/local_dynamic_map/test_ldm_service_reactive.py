@@ -8,16 +8,16 @@ from flexstack.facilities.local_dynamic_map.ldm_service_reactive import (
 
 
 class TestLDMServiceReactive(unittest.TestCase):
-    @patch("time.monotonic")
-    def setUp(self, mock_monotonic):
-        mock_monotonic.return_value = 0.0
+    @patch("flexstack.utils.time_service.TimeService.time")
+    def setUp(self, mock_time):
+        mock_time.return_value = 0.0
         self.ldm_maintenance = MagicMock()
         self.ldm_service = LDMServiceReactive(self.ldm_maintenance)
 
     @patch("flexstack.facilities.local_dynamic_map.ldm_service.LDMService.add_provider_data")
-    @patch("time.monotonic")
-    def test_add_provider_data(self, mock_monotonic, mock_parent_add_provider_data):
-        mock_monotonic.return_value = 1000.0
+    @patch("flexstack.utils.time_service.TimeService.time")
+    def test_add_provider_data(self, mock_time, mock_parent_add_provider_data):
+        mock_time.return_value = 1000.0
         mock_parent_add_provider_data.return_value = 1
         self.ldm_service.attend_subscriptions = MagicMock()
         test_dict = {"a": 1, "b": 2}

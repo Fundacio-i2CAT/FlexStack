@@ -406,26 +406,40 @@ class Test_ldm_maintenance(unittest.TestCase):
         self.ldm_maintenance.del_provider_data.assert_called()
         mock_print.assert_called()
 
-    @patch("flexstack.facilities.local_dynamic_map.ldm_classes.Utils")
-    def test_check_and_delete_area_of_maintenance(self, mock_utils):
-        mock_utils.euclidian_distance = MagicMock(return_value=1)
-        self.ldm_maintenance.get_all_data_containers = MagicMock(
-            return_value=list_database_example
-        )
+    def test_check_and_delete_area_of_maintenance(self):
+        """
+        Records farther than the area radius (WGS84 distance) are deleted, those inside are
+        kept (ETSI EN 302 895 5.3.2).
+        """
+        inside = list_database_example[0]
+        outside = json.loads(json.dumps(inside))
+        outside["location"]["referencePosition"]["latitude"] += 300_000  # 3,3 km North
+        self.ldm_maintenance.get_all_data_containers = MagicMock(return_value=[inside, outside])
         self.ldm_maintenance.del_provider_data = MagicMock()
+        position = inside["location"]["referencePosition"]
         self.ldm_maintenance.area_of_maintenance = Location.initializer(
-            latitude=407143528,
-            longitude=-740059731,
-            altitude_value=1000,
-        )
+            latitude=position["latitude"], longitude=position["longitude"], radius=2000)
+        self.assertEqual(self.ldm_maintenance.area_radius_m(), 2000.0)
+        deleted = self.ldm_maintenance.check_and_delete_area_of_maintenance()
+        self.assertEqual(deleted, [outside])
+        self.ldm_maintenance.del_provider_data.assert_called_once_with(outside)
 
-        area_of_maintenance_invalidity_data_containers = (
-            self.ldm_maintenance.check_and_delete_area_of_maintenance()
-        )
-        assert self.ldm_maintenance.del_provider_data.called
-        self.assertEqual(
-            area_of_maintenance_invalidity_data_containers, list_database_example
-        )
+    def test_update_area_center_and_tpv_callback(self):
+        """
+        The area centre follows the station (update_area_center; the deprecated TPV
+        callback updates its Location in place, without KeyError for missing fields).
+        """
+        location = Location.initializer(latitude=415_520_000, longitude=21_340_000, radius=1000)
+        self.ldm_maintenance.area_of_maintenance = location
+        self.ldm_maintenance.update_area_center(415_530_000, 21_350_000)
+        moved = self.ldm_maintenance.area_of_maintenance.reference_position
+        self.assertEqual((moved.latitude, moved.longitude), (415_530_000, 21_350_000))
+        self.assertEqual(self.ldm_maintenance.area_radius_m(), 1000.0, "shape kept")
+        location.location_service_callback({"class": "TPV", "lat": 41.6, "lon": 2.2})
+        self.assertEqual((location.reference_position.latitude, location.reference_position.longitude),
+                         (416_000_000, 22_000_000))
+        location.location_service_callback({"class": "TPV", "mode": 1})  # no position: ignored
+        self.assertEqual(location.reference_position.latitude, 416_000_000)
 
     @patch(
         "flexstack.facilities.local_dynamic_map.ldm_maintenance.LDMMaintenance.check_and_delete_time_validity"

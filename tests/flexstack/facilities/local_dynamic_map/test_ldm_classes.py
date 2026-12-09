@@ -212,11 +212,15 @@ class TestPositioning(unittest.TestCase):
         self.assertEqual(position.to_dict(), expected)
 
     def test_update_with_gpsd_tpv(self) -> None:
-        tpv = {"lat": 41.0, "lon": 2.0, "epx": 1, "epy": 2, "track": 3, "alt": 4, "epv": 5}
+        tpv = {"lat": 41.0, "lon": 2.0, "epx": 1, "epy": 2, "track": 3, "alt": 4, "altHAE": 7, "epv": 5}
         updated = ReferencePosition.update_with_gpsd_tpv(tpv)
         self.assertEqual(updated.latitude, Latitude.convert_latitude_to_its_latitude(41.0))
         self.assertEqual(updated.longitude, Longitude.convert_longitude_to_its_longitude(2.0))
-        self.assertEqual(updated.altitude.altitude_value, 4)
+        self.assertEqual(updated.altitude.altitude_value, 7, "height above the ellipsoid, not alt (MSL)")
+        # Missing fields keep the defaults instead of raising KeyError.
+        bare = ReferencePosition.update_with_gpsd_tpv({"lat": 41.0, "lon": 2.0, "alt": 4})
+        self.assertEqual((bare.altitude.altitude_value, bare.position_confidence_ellipse.semi_major_confidence),
+                         (0, 0))
 
 
 class TestStationAndDirection(unittest.TestCase):

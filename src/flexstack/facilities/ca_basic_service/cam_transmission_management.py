@@ -42,6 +42,10 @@ from ...btp.service_access_point import (
 from ...security.security_profiles import SecurityProfile
 from ...utils.time_service import ITS_EPOCH_MS, ELAPSED_MILLISECONDS, TimeService
 from .cam_ldm_adaptation import CABasicServiceLDM
+from .cam_poti import apply_poti_state, tpv_of
+from ..poti.path import Waypoint, chained_path
+from ..poti.state import KinematicState
+from ..poti.time import ItsTimestamp, TimeError
 
 # ---------------------------------------------------------------------------
 # Timing constants (ETSI TS 103 900 V2.3.1 §6.1.2)
@@ -64,6 +68,11 @@ CAM_PACKET_LIFETIME_S = 0.95  # GN packet lifetime of CAMs [s] (< 1 s, TP/CAM/MS
 # T_CheckCamGen apart, but millisecond truncation of the timestamps can make the
 # measured interval 1 ms shorter.
 TIMESTAMP_TOLERANCE_MS = 1
+# Default GN TC ID of the CAMs: pCamTrafficClass of the C2C-CC Basic System
+# Profile R1.6.8 (RS_BSP_292), AC_BE on ITS-G5 (ETSI TS 103 836-4-2 Table 4) and
+# PPPP 3 on LTE-V2X / NR-V2X (ETSI TS 103 836-4-3 Table 3). TS 103 900 leaves
+# the priority to the PCI (§6.3).
+P_CAM_TRAFFIC_CLASS_ID = 2
 
 # ---------------------------------------------------------------------------
 # Station types that must include the Two-Wheeler extension container (§6.1.2)
@@ -781,6 +790,8 @@ class CAMTransmissionManagement:
         # §6.1.2 — T_GenCam_DCC, provided by the management layer (DCC)
         self.t_gen_cam_dcc: int = T_GEN_CAM_DCC
         self._n_gen_cam_counter: int = 0         # consecutive condition-2 CAMs
+        # GN traffic class of the CAMs; default TC ID P_CAM_TRAFFIC_CLASS_ID.
+        self.traffic_class: TrafficClass = TrafficClass.with_tc_id(P_CAM_TRAFFIC_CLASS_ID)
 
         # Dynamics state of the last transmitted CAM
         self._last_cam_time_ms: Optional[int] = None
@@ -801,6 +812,9 @@ class CAMTransmissionManagement:
 
         # Current GPS/position data from the location service
         self._current_tpv: Optional[dict] = None
+        # The latest PoTi state, when the position comes from the PoTi entity
+        # (poti_callback).
+        self._current_state: Optional[KinematicState] = None
         self._tpv_lock = threading.Lock()
         # Latest in-vehicle data (§5.2, §7.1), guarded by _tpv_lock
         self._in_vehicle_data = InVehicleData()
@@ -816,8 +830,19 @@ class CAMTransmissionManagement:
     # Service lifecycle (§5.3.1 (CA_Activation))
     # ------------------------------------------------------------------
 
-    def start(self) -> None:
-        """Activate the CA service.  Starts the T_CheckCamGen timer (§5.3.1 (CA_Activation))."""
+    def start(self, driven: bool = False) -> None:
+        """
+        Activate the CA service (§5.3.1 (CA_Activation)) and start the
+        T_CheckCamGen timer.
+
+        Parameters
+        ----------
+        driven : bool
+            Do not start the timer: the owner (a discrete-event simulation, tests)
+            calls :meth:`check_cam_generation` at every T_CheckCamGen expiry on its
+            own clock (Annex B.2.4; step 1: the first after a random delay in
+            [0, T_CheckCamGen)).
+        """
         if self._active:
             return
         self._active = True
@@ -834,6 +859,8 @@ class CAMTransmissionManagement:
         self._path_history.clear()
         self.t_gen_cam = T_GEN_CAM_MAX
         self._n_gen_cam_counter = 0
+        if driven:
+            return
         # Annex B.2.4 step 1 — non-clock-synchronised start (random initial delay)
         initial_delay_s = random.uniform(0.0, T_CHECK_CAM_GEN / 1000.0)
         self._schedule_next_check(initial_delay_s)
@@ -859,6 +886,10 @@ class CAMTransmissionManagement:
         """
         self.t_gen_cam_dcc = max(T_GEN_CAM_MIN, min(T_GEN_CAM_MAX, int(t_gen_cam_dcc_ms)))
 
+    def set_traffic_class(self, traffic_class: TrafficClass) -> None:
+        """Set the GN traffic class of the next CAMs."""
+        self.traffic_class = traffic_class
+
     # ------------------------------------------------------------------
     # Location service integration
     # ------------------------------------------------------------------
@@ -877,6 +908,19 @@ class CAMTransmissionManagement:
         """
         with self._tpv_lock:
             self._current_tpv = tpv
+            self._current_state = None
+
+    def poti_callback(self, state: KinematicState) -> None:
+        """
+        Cache the latest PoTi state (ETSI EN 302 890-2 5.5.5): CAMs then carry its
+        reference position, time and 95 % confidences
+        (:func:`~flexstack.facilities.ca_basic_service.cam_poti.apply_poti_state`).
+        Replaces the deprecated :meth:`location_service_callback`; register it with
+        :meth:`flexstack.facilities.poti.Poti.add_callback`.
+        """
+        with self._tpv_lock:
+            self._current_tpv = tpv_of(state)
+            self._current_state = state
 
     def update_in_vehicle_data(self, **changes) -> InVehicleData:
         """
@@ -949,32 +993,52 @@ class CAMTransmissionManagement:
             # Annex B.2.4 step 8 — always restart T_CheckCamGen
             self._schedule_next_check()
 
-    def _evaluate_and_maybe_send(self) -> None:
-        """Evaluate CAM generation conditions and send if required."""
+    def check_cam_generation(self, now_ms: Optional[int] = None) -> bool:
+        """
+        T_CheckCamGen expiry at ``now_ms`` (Unix ms; the time service when
+        ``None``): evaluate the generation conditions of §6.1.2 and send a CAM
+        when one holds (Annex B.2.4 steps 2-7), without restarting the timer.
+        Used with ``start(driven=True)``.
+
+        Returns
+        -------
+        bool
+            True when a CAM was sent.
+        """
+        if not self._active:
+            return False
+        return self._evaluate_and_maybe_send(now_ms)
+
+    def _evaluate_and_maybe_send(self, now_ms: Optional[int] = None) -> bool:
+        """Evaluate CAM generation conditions and send if required; True when sent."""
         with self._tpv_lock:
             tpv = self._current_tpv
+            state = self._current_state
         if tpv is None:
-            return
+            return False
 
-        now_ms = int(TimeService.time() * 1000)
+        if now_ms is None:
+            now_ms = int(TimeService.time() * 1000)
 
         # First CAM after activation — send immediately (no elapsed constraint);
         # T_GenCam keeps its default T_GenCamMax (condition 0: neither 1 nor 2).
         if self._last_cam_time_ms is None:
-            self._generate_and_send_cam(tpv, now_ms, condition=0)
-            return
+            self._generate_and_send_cam(tpv, now_ms, condition=0, state=state)
+            return True
 
         elapsed_ms = now_ms - self._last_cam_time_ms + TIMESTAMP_TOLERANCE_MS
         t_gen_cam_dcc = self.t_gen_cam_dcc
 
         # Condition 1 (§6.1.2): elapsed ≥ T_GenCam_DCC  AND  dynamics changed
         if elapsed_ms >= t_gen_cam_dcc and self._check_dynamics(tpv):
-            self._generate_and_send_cam(tpv, now_ms, condition=1)
-            return
+            self._generate_and_send_cam(tpv, now_ms, condition=1, state=state)
+            return True
 
         # Condition 2 (§6.1.2): elapsed ≥ T_GenCam  AND  elapsed ≥ T_GenCam_DCC
         if elapsed_ms >= self.t_gen_cam and elapsed_ms >= t_gen_cam_dcc:
-            self._generate_and_send_cam(tpv, now_ms, condition=2)
+            self._generate_and_send_cam(tpv, now_ms, condition=2, state=state)
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Dynamics check — §6.1.2 Condition 1
@@ -1077,45 +1141,45 @@ class CAMTransmissionManagement:
             "pathHistory": self._get_path_history(tpv),
         }
 
+    @staticmethod
+    def _tpv_time(tpv: dict) -> ItsTimestamp:
+        """
+        The acquisition time of a TPV position when it has one, else now. Only differences
+        matter: a time before the ITS epoch (tests) is taken on a relative scale.
+        """
+        try:
+            return ItsTimestamp.parse_iso8601_utc(tpv["time"])
+        except (KeyError, TypeError, TimeError):
+            pass
+        now_us = round(TimeService.time() * 1_000_000)
+        try:
+            return ItsTimestamp.from_unix_utc_micros(now_us)
+        except TimeError:
+            return ItsTimestamp.from_tai_micros(now_us)
+
     def _get_path_history(self, current_tpv: dict) -> list:
         """
-        Convert the stored path history to a list of PathPoint dicts relative
-        to the current position.  Entries outside the DeltaLatitude/DeltaLongitude
-        valid range (-131071..131072) are dropped.
+        The path history of the low frequency container (up to 23 points, newest first):
+        the positions of the previous CAMs as a CDD Path, the first point relative to the
+        reference position of this CAM (``current_tpv``), each next one to the previous
+        point, with the travel times between them (:func:`chained_path`). Times are the
+        positions' acquisition times when known (TPV ``time``), else now.
         """
         current_lat = current_tpv.get("lat")
         current_lon = current_tpv.get("lon")
         if current_lat is None or current_lon is None or not self._path_history:
             return []
-
-        now_ms = int(TimeService.time() * 1000)
-        result = []
-        for h_lat, h_lon, h_time_ms in reversed(self._path_history):
-            delta_lat = round((h_lat - current_lat) * 10_000_000)
-            delta_lon = round((h_lon - current_lon) * 10_000_000)
-            if not (-131071 <= delta_lat <= 131072):
-                break
-            if not (-131071 <= delta_lon <= 131072):
-                break
-            delta_time_10ms = max(1, min(65534, round((now_ms - h_time_ms) / 10)))
-            result.append({
-                "pathPosition": {
-                    "deltaLatitude": delta_lat,
-                    "deltaLongitude": delta_lon,
-                    "deltaAltitude": 12800,  # unavailable
-                },
-                "pathDeltaTime": delta_time_10ms,
-            })
-            if len(result) >= 23:  # ASN.1 WITH COMPONENTS limit in LF container
-                break
-        return result
+        reference = Waypoint(self._tpv_time(current_tpv), current_lat, current_lon)
+        history = [Waypoint(t, lat, lon) for lat, lon, t in reversed(self._path_history)]
+        return [step.to_path_point() for step in chained_path(reference, history, 23, True)]
 
     # ------------------------------------------------------------------
     # CAM generation and transmission (Annex B.2.4/B.2.5)
     # ------------------------------------------------------------------
 
     def _generate_and_send_cam(
-        self, tpv: dict, now_ms: int, condition: int
+        self, tpv: dict, now_ms: int, condition: int,
+        state: Optional[KinematicState] = None,
     ) -> None:
         """
         Build the CAM, encode it and transmit it via BTP (Annex B.2.4 steps 3–6).
@@ -1139,6 +1203,8 @@ class CAMTransmissionManagement:
         cam.fullfill_with_vehicle_data(self.vehicle_data)
         cam.fullfill_with_tpv_data(tpv)
         self._apply_in_vehicle_data(cam)
+        if state is not None:
+            apply_poti_state(cam.cam, state)
 
         if include_lf:
             cam.cam["cam"]["camParameters"]["lowFrequencyContainer"] = (
@@ -1182,7 +1248,7 @@ class CAMTransmissionManagement:
             destination_port=2001,
             gn_packet_transport_type=PacketTransportType(),
             communication_profile=CommunicationProfile.UNSPECIFIED,
-            traffic_class=TrafficClass(),
+            traffic_class=self.traffic_class,
             # Lifetime below 1 s (TS 102 868-2 TP/CAM/MSD/PAR/BV-03; TS 103 900
             # V2.2.1 §5.3.4.1: at most 1000 ms): 950 ms = 19 x 50 ms.
             gn_max_packet_lifetime=CAM_PACKET_LIFETIME_S,
@@ -1244,7 +1310,7 @@ class CAMTransmissionManagement:
 
         # Update path history (add current position)
         if "lat" in tpv and "lon" in tpv:
-            self._path_history.append((tpv["lat"], tpv["lon"], now_ms))
+            self._path_history.append((tpv["lat"], tpv["lon"], self._tpv_time(tpv)))
             if len(self._path_history) > 40:
                 self._path_history.pop(0)
 

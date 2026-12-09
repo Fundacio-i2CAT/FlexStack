@@ -65,30 +65,34 @@ class TimestampIts:
                 )
             )
         else:
+            # Millisecond precision (TimestampIts), from the stack's time source.
             return TimestampIts(
                 TimestampIts.transform_utc_seconds_timestamp_to_timestamp_its(
-                    int(TimeService.time())
+                    TimeService.time()
                 )
             )
 
     @staticmethod
     def transform_utc_seconds_timestamp_to_timestamp_its(
-        utc_timestamp_seconds: int,
+        utc_timestamp_seconds: float,
     ) -> int:
         """
         Method to transform a UTC timestamp to a ETSI ITS timestamp.
 
         Parameters
         ----------
-        utc_timestamp_seconds : int
+        utc_timestamp_seconds : float
             UTC timestamp in seconds to be converted.
 
         Returns
         -------
         int
-            Converted ITS timestamp.
+            Converted ITS timestamp (whole milliseconds, truncated). The seconds are
+            first rounded to whole microseconds so that a time such as x.001 s, which a
+            float holds as x.000999…, gives x001 ms and not x000 ms.
         """
-        return int((utc_timestamp_seconds - ITS_EPOCH + ELAPSED_SECONDS) * 1000)
+        unix_us = round(utc_timestamp_seconds * 1_000_000)
+        return unix_us // 1000 + (ELAPSED_SECONDS - ITS_EPOCH) * 1000
 
     def __add__(self, other: TimestampIts) -> TimestampIts:
         """
@@ -557,19 +561,21 @@ class ReferencePosition:
         ReferencePosition
             Updated ReferencePosition instance.
 
-        TODO: In the future the altitude and the confidence ellipses should be updated as well.
+        Missing error estimates or track keep the initializer's defaults (0); the altitude
+        is the height above the ellipsoid (``altHAE``, EN 302 890-2 6.1: never ``alt`` /
+        ``altMSL``), 0 when absent.
         """
         return cls(
             latitude=Latitude.convert_latitude_to_its_latitude(tpv["lat"]),
             longitude=Longitude.convert_longitude_to_its_longitude(tpv["lon"]),
             position_confidence_ellipse=PositionConfidenceEllipse(
-                semi_major_confidence=tpv["epx"],
-                semi_minor_confidence=tpv["epy"],
-                semi_major_orientation=tpv["track"],
+                semi_major_confidence=tpv.get("epx", 0),
+                semi_minor_confidence=tpv.get("epy", 0),
+                semi_major_orientation=tpv.get("track", 0),
             ),
             altitude=Altitude(
-                altitude_value=tpv["alt"],
-                altitude_confidence=tpv["epv"],
+                altitude_value=tpv.get("altHAE", 0),
+                altitude_confidence=tpv.get("epv", 0),
             ),
         )
 
@@ -808,15 +814,20 @@ class Location:
 
     def location_service_callback(self, tpv: dict) -> None:
         """
-        When the location is tracking the position of the vehicle, this method should be called to update the location
-        of the vehicle.
+        Deprecated (use :meth:`LDMFacility.update_area_from_poti`): move this Location to the
+        position of a gpsd TPV. The Location is updated in place, so an LDM built with it as
+        its area of maintenance follows the station. A TPV without latitude / longitude is
+        ignored.
 
         Parameters
         ----------
         tpv : dict
             Dictionary containing the location data.
         """
-        self.reference_position.update_with_gpsd_tpv(tpv)
+        if "lat" not in tpv or "lon" not in tpv:
+            return
+        # A frozen dataclass shared with the LDM: updated in place on purpose.
+        object.__setattr__(self, "reference_position", ReferencePosition.update_with_gpsd_tpv(tpv))
 
     @staticmethod
     def location_builder_circle(

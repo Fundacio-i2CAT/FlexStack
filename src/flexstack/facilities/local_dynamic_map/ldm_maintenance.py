@@ -1,16 +1,15 @@
 from __future__ import annotations
+from dataclasses import replace
 import time
 import json
 import logging
-from ...utils.time_service import TimeService
 from .ldm_classes import Location, RequestDataObjectsReq, TimestampIts, AddDataProviderReq
 from .ldm_constants import (
-    MAINTENANCE_AREA_MAX_ALTITUDE_DIFFERENCE,
     NEW_DATA_RECIEVED,
     NO_NEW_DATA_RECIEVED,
 )
 from .database import DataBase
-from .ldm_classes import Utils
+from ..poti.geodesy import distance_m
 
 
 class LDMMaintenance:
@@ -170,51 +169,60 @@ class LDMMaintenance:
         time_invalidity_data_containers = []
         try:
             for data_container in self.get_all_data_containers():
-                if TimestampIts((data_container["timeValidity"]*1000) + data_container["timestamp"]) < TimestampIts.initialize_with_utc_timestamp_seconds(int(TimeService.time())):
+                valid_until = TimestampIts((data_container["timeValidity"] * 1000) + data_container["timestamp"])
+                if valid_until < TimestampIts.initialize_with_utc_timestamp_seconds():
                     self.del_provider_data(data_container)
                     time_invalidity_data_containers.append(data_container)
         except json.decoder.JSONDecodeError as e:
             print(f"Error checking time validity: {str(e)}")
         return time_invalidity_data_containers
 
+    def area_radius_m(self) -> float | None:
+        """
+        Radius (m) of the area of maintenance: the circle's radius, or the larger semi-axis
+        of a rectangle or ellipse (a conservative circle around it); None without area.
+        """
+        area = self.area_of_maintenance.reference_area.geometric_area
+        if area.circle is not None:
+            return float(area.circle.radius)
+        shape = area.rectangle if area.rectangle is not None else area.ellipse
+        if shape is not None:
+            return float(max(shape.a_semi_axis, shape.b_semi_axis))
+        return None
+
+    def update_area_center(self, latitude: int, longitude: int) -> None:
+        """
+        Move the area of maintenance to (latitude, longitude) in 1e-7 degree (e.g. the
+        station's position), keeping its shape. Mirrors RustFlexstack ``AreaCenter::update``.
+        """
+        position = replace(self.area_of_maintenance.reference_position,
+                           latitude=latitude, longitude=longitude)
+        self.area_of_maintenance = replace(self.area_of_maintenance, reference_position=position)
+
     def check_and_delete_area_of_maintenance(self) -> list[int]:
         """
         Method according to ETSI EN 302 895 V1.1.1 (2014-09). Section 5.3.2
 
-        Method checks if the data is still valid according to the area of maintenance.
+        Deletes the data containers outside the area of maintenance: farther than its radius
+        (:meth:`area_radius_m`) from its centre, by WGS84 distance (EN 302 890-2 6.3.3.1).
+        Mirrors RustFlexstack ``LdmStore::remove_out_of_area``.
 
         Parameters
         ----------
         None
         """
-        area_maintenance_invalidity_data_containers = []
+        radius = self.area_radius_m()
+        if radius is None or radius <= 0:
+            return []
+        centre = self.area_of_maintenance.reference_position
+        outside = []
         for data_container in self.get_all_data_containers():
-            distance_between_points_and_maintenance_area = Utils.euclidian_distance(
-                (
-                    data_container["location"]["referencePosition"]["latitude"],
-                    data_container["location"]["referencePosition"]["longitude"],
-                ),
-                (
-                    self.area_of_maintenance.reference_position.latitude,
-                    self.area_of_maintenance.reference_position.longitude,
-                ),
-            )
-            if (
-                self.area_of_maintenance.reference_area.relevance_area.relevance_distance.compare_with_int(
-                    int(distance_between_points_and_maintenance_area)
-                )
-                and (
-                    data_container["location"]["referencePosition"]["altitude"]["altitudeValue"]
-                    - self.area_of_maintenance.reference_position.altitude.altitude_value
-                )
-                ^ 2
-                < MAINTENANCE_AREA_MAX_ALTITUDE_DIFFERENCE
-            ):
+            position = data_container["location"]["referencePosition"]
+            if distance_m(centre.latitude / 1e7, centre.longitude / 1e7,
+                          position["latitude"] / 1e7, position["longitude"] / 1e7) > radius:
                 self.del_provider_data(data_container)
-                area_maintenance_invalidity_data_containers.append(
-                    data_container)
-
-        return area_maintenance_invalidity_data_containers
+                outside.append(data_container)
+        return outside
 
     def collect_trash(self) -> None:
         """

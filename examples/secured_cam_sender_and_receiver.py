@@ -32,7 +32,7 @@ Run two terminals simultaneously to see cross-station CAM verification::
     # Terminal 2
     python examples/secured_cam_sender_and_receiver.py --at 2
 
-Each instance signs outgoing CAMs with its own AT while keeping both AT1 and AT2
+Each instance signs outgoing CAMs with its own AT while keeping every AT of the certificate directory
 in its :class:`~flexstack.security.certificate_library.CertificateLibrary` as
 *known* authorization tickets.  This allows every station to verify messages from
 either peer, regardless of whether the message carries a full certificate or only
@@ -71,6 +71,8 @@ import random
 import time
 import logging
 
+from flexstack.facilities.poti import (Poti, PositionMeasurement, StationGeometry, StationType,
+                                       SystemClock, TpvSource)
 from flexstack.facilities.local_dynamic_map.ldm_classes import ComparisonOperators
 from flexstack.facilities.ca_basic_service.cam_transmission_management import VehicleData
 from flexstack.facilities.ca_basic_service.ca_basic_service import CooperativeAwarenessBasicService
@@ -157,7 +159,22 @@ def _cert_path(name: str) -> str:
     return os.path.join(CERTS_DIR, name)
 
 
-def _check_cert_files() -> None:
+def _at_indices() -> "list[int]":
+    """Indices k of the ``at<k>.cert`` files in CERTS_DIR, sorted."""
+    names = os.listdir(CERTS_DIR) if os.path.isdir(CERTS_DIR) else []
+    return sorted(int(n[2:-5]) for n in names
+                  if n.startswith("at") and n.endswith(".cert") and n[2:-5].isdigit())
+
+
+def _positive_int(text: str) -> int:
+    """argparse type: an integer >= 1."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
+def _check_cert_files(at_index: int) -> None:
     """
     Check that all required certificate files are present.
 
@@ -170,8 +187,7 @@ def _check_cert_files() -> None:
     required = [
         "root_ca.cert", "root_ca.pem",
         "aa.cert", "aa.pem",
-        "at1.cert", "at1.pem",
-        "at2.cert", "at2.pem",
+        f"at{at_index}.cert", f"at{at_index}.pem",
     ]
     missing = [f for f in required if not os.path.isfile(_cert_path(f))]
     if missing:
@@ -197,7 +213,7 @@ def _load_at_as_own(
     backend : PythonECDSABackend
         The ECDSA backend that will hold the imported private key.
     index : int
-        AT index (1 or 2) that determines which ``at<index>.cert`` /
+        AT index N that determines which ``at<index>.cert`` /
         ``at<index>.pem`` file pair is read.
     aa : Certificate
         The Authorization Authority certificate that issued this AT, used to
@@ -226,7 +242,7 @@ def _load_at_as_known(index: int, aa: Certificate) -> Certificate:
     Parameters
     ----------
     index : int
-        AT index (1 or 2) selecting which ``at<index>.cert`` file is read.
+        AT index N selecting which ``at<index>.cert`` file is read.
     aa : Certificate
         The Authorization Authority certificate that issued this AT.
 
@@ -249,14 +265,14 @@ def build_security_stack(at_index: int) -> tuple:
     a :class:`~flexstack.security.sign_service.SignService` and a
     :class:`~flexstack.security.verify_service.VerifyService`.
 
-    Both AT1 and AT2 are registered as *known* authorization tickets so that
+    Every AT of the certificate directory is registered as a *known* authorization ticket so that
     this station can verify digest-signed messages from either peer without
     waiting for a full-certificate transmission.
 
     Parameters
     ----------
     at_index : int
-        Which AT (1 or 2) this station uses for signing outgoing messages.
+        Which AT (at<N>) this station uses for signing outgoing messages.
 
     Returns
     -------
@@ -269,7 +285,7 @@ def build_security_stack(at_index: int) -> tuple:
     SystemExit
         If any certificate file is missing (see :func:`_check_cert_files`).
     """
-    _check_cert_files()
+    _check_cert_files(at_index)
 
     backend = PythonECDSABackend()
 
@@ -290,19 +306,18 @@ def build_security_stack(at_index: int) -> tuple:
     # as known authorization tickets for peer verification.
     # ------------------------------------------------------------------
     own_at = _load_at_as_own(backend, at_index, aa)
-    peer_index = 2 if at_index == 1 else 1
-    peer_at = _load_at_as_known(peer_index, aa)
+    peer_ats = [_load_at_as_known(k, aa) for k in _at_indices() if k != at_index]
 
     # ------------------------------------------------------------------
     # Build CertificateLibrary with the full chain of trust.
-    # - known_authorization_tickets: both AT1 and AT2 (for digest verification)
+    # - known_authorization_tickets: every AT in CERTS_DIR (for digest verification)
     # - own_certificates: the station's own AT (for signing)
     # ------------------------------------------------------------------
     cert_library = CertificateLibrary(
         ecdsa_backend=backend,
         root_certificates=[root_ca],
         aa_certificates=[aa],
-        at_certificates=[own_at, peer_at],
+        at_certificates=[own_at, *peer_ats],
     )
     cert_library.add_own_certificate(own_at)
 
@@ -413,14 +428,14 @@ def main() -> None:
     station until a ``KeyboardInterrupt`` is raised.
     """
     parser = argparse.ArgumentParser(
-        description="Secured CAM sender/receiver (select station 1 or 2 via --at)"
+        description="Secured CAM sender/receiver (select the station\'s AT via --at N)"
     )
     parser.add_argument(
         "--at",
-        type=int,
-        choices=[1, 2],
+        type=_positive_int,
         required=True,
-        help="Authorization Ticket index for this station (1 or 2)",
+        help="Authorization Ticket at<N>.cert / at<N>.pem this station signs with "
+             "(generate_certificate_chain.py --ats / --extend issues more)",
     )
     args = parser.parse_args()
 
@@ -432,6 +447,21 @@ def main() -> None:
         start_lat=POSITION_COORDINATES[0],
         start_lon=POSITION_COORDINATES[1],
     )
+
+    # PoTi entity of the station (ETSI EN 302 890-2): the simulated trajectory reaches it
+    # as gpsd TPV reports (TpvSource), as a real receiver would; every service takes
+    # its states.
+    geometry = StationGeometry(StationType.PASSENGER_CAR, 4.5, 1.8, (0.0, 0.0, 0.0))
+    geometry = geometry.evolve(antenna=(*geometry.reference_in_box(), 0.0))
+    poti = Poti(geometry, SystemClock())
+    tpv_source = TpvSource()
+
+    def tpv_to_poti(tpv: dict) -> None:
+        measurement = tpv_source.report(tpv)
+        if isinstance(measurement, PositionMeasurement):
+            poti.update(measurement)
+
+    location_service.add_callback(tpv_to_poti)
 
     # Instantiate a GN router with security enabled
     mib = MIB(
@@ -448,7 +478,7 @@ def main() -> None:
         sign_service=sign_service,
         verify_service=verify_service,
     )
-    location_service.add_callback(gn_router.refresh_ego_position_vector)
+    poti.add_callback(gn_router.update_from_poti_state)
 
     # Instantiate a BTP router
     btp_router = BTPRouter(gn_router)
@@ -472,7 +502,6 @@ def main() -> None:
         ldm_service_type="Reactive",
         ldm_database_type="Dictionary",
     )
-    location_service.add_callback(ldm_location.location_service_callback)
 
     # Subscribe to LDM to print received CAMs
     register_resp: RegisterDataConsumerResp = ldm.if_ldm_4.register_data_consumer(
@@ -532,9 +561,7 @@ def main() -> None:
         vehicle_data=vehicle_data,
         ldm=ldm,
     )
-    location_service.add_callback(
-        ca_basic_service.cam_transmission_management.location_service_callback
-    )
+    poti.add_callback(ca_basic_service.cam_transmission_management.poti_callback)
 
     # Instantiate a Link Layer and start the main loop
     btp_router.freeze_callbacks()
