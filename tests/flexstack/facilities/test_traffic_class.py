@@ -1,6 +1,7 @@
 """
 Configurable GN traffic class of the CA, VRU and DEN services (default TC ID 0;
-CAMs 2, pCamTrafficClass of the C2C-CC Basic System Profile).
+CAMs 2, pCamTrafficClass of the C2C-CC Basic System Profile; VAMs the class of
+the CAMs).
 
 Mirrors the RustFlexstack tests cams_carry_the_configured_traffic_class,
 vams_carry_the_configured_traffic_class, denms_carry_the_configured_traffic_class
@@ -87,7 +88,10 @@ class TestTrafficClass(unittest.TestCase):
                                       cluster_support=False)
         service.vam_transmission_management.vam_coder = MagicMock(
             encode=MagicMock(return_value=b"encoded"))
-        self.assertEqual(service.traffic_class, TrafficClass())
+        self.assertEqual(service.traffic_class, TrafficClass.with_tc_id(P_CAM_TRAFFIC_CLASS_ID))
+        service.vam_transmission_management.send_next_vam(VAMMessage())
+        self.assertEqual(btp_router.btp_data_request.call_args[0][0].traffic_class,
+                         TrafficClass.with_tc_id(P_CAM_TRAFFIC_CLASS_ID))
         service.set_traffic_class(TrafficClass.with_tc_id(3))
         service.vam_transmission_management.send_next_vam(VAMMessage())
         self.assertEqual(btp_router.btp_data_request.call_args[0][0].traffic_class,

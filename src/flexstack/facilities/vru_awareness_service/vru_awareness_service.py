@@ -98,8 +98,9 @@ class VRUAwarenessService:
 
     def set_traffic_class(self, traffic_class: TrafficClass) -> None:
         """
-        Set the GN traffic class of the VAMs (default TC ID 0). On ITS-G5 it
-        selects the EDCA access category (ETSI TS 103 836-4-2 Table 4).
+        Set the GN traffic class of the VAMs (default TC ID
+        P_VAM_TRAFFIC_CLASS_ID, the class of the CAMs). On ITS-G5 it selects
+        the EDCA access category (ETSI TS 103 836-4-2 Table 4).
         """
         self.vam_transmission_management.traffic_class = traffic_class
 

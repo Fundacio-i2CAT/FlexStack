@@ -20,13 +20,23 @@ from ...btp.service_access_point import (
     TrafficClass,
 )
 from ...utils.time_service import TimeService
-from ..ca_basic_service.cam_transmission_management import CooperativeAwarenessMessage, GenerationDeltaTime
+from ..ca_basic_service.cam_transmission_management import (
+    P_CAM_TRAFFIC_CLASS_ID,
+    CooperativeAwarenessMessage,
+    GenerationDeltaTime,
+)
 from ...security.security_profiles import SecurityProfile
 from . import vam_constants
 from .vam_poti import apply_poti_state
 from ..ca_basic_service.cam_poti import tpv_of
 from ..poti.state import KinematicState
 from .vru_clustering import VBSClusteringManager
+
+# Default GN TC ID of the VAMs: the class of the CAMs (P_CAM_TRAFFIC_CLASS_ID),
+# both being periodic awareness messages: AC_BE on ITS-G5 (ETSI TS 103 836-4-2
+# Table 4) and PPPP 3 on LTE-V2X / NR-V2X (ETSI TS 103 836-4-3 Table 3).
+# TS 103 300-3 leaves the priority to the PCI.
+P_VAM_TRAFFIC_CLASS_ID = P_CAM_TRAFFIC_CLASS_ID
 
 
 @dataclass(frozen=True)
@@ -573,9 +583,9 @@ class VAMTransmissionManagement:
         self.device_data_provider = device_data_provider
         self.vru_basic_service_ldm = vru_basic_service_ldm
         self.vam_coder = vam_coder
-        # GN traffic class of the VAMs (TS 103 300-3 leaves the priority to
-        # the PCI); default TC ID 0.
-        self.traffic_class: TrafficClass = TrafficClass()
+        # GN traffic class of the VAMs; default TC ID P_VAM_TRAFFIC_CLASS_ID,
+        # the class of the CAMs.
+        self.traffic_class: TrafficClass = TrafficClass.with_tc_id(P_VAM_TRAFFIC_CLASS_ID)
         self.clustering_manager: VBSClusteringManager | None = clustering_manager
         # self.T_Genvam_DCC = T_GenvamMin We don't have a DCC yet.
         self.t_genvam = vam_constants.T_GENVAMMIN
